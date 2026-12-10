@@ -1,4 +1,4 @@
-from pydantic import BaseModel, Field, ConfigDict
+from pydantic import BaseModel, Field, ConfigDict, model_validator
 from typing import Optional, Dict, Any
 
 # Z-API Webhook Schema
@@ -24,6 +24,76 @@ class ZApiWebhookPayload(BaseModel):
     messageId: Optional[str] = None
     eventType: str
     content: ZApiContent
+
+    @model_validator(mode="before")
+    @classmethod
+    def normalize_native_zapi(cls, data: Any) -> Any:
+        if not isinstance(data, dict):
+            return data
+        if "eventType" in data and "content" in data:
+            return data
+
+        zapi_type = data.get("type")
+        phone = data.get("phone") or ""
+
+        # Ignore non-ReceivedCallback events, self-sent messages, groups, newsletters, status replies
+        if (
+            zapi_type != "ReceivedCallback"
+            or data.get("fromMe") is True
+            or data.get("isGroup") is True
+            or data.get("isNewsletter") is True
+            or data.get("isStatusReply") is True
+        ):
+            return {
+                "instanceId": data.get("instanceId"),
+                "messageId": data.get("messageId"),
+                "eventType": zapi_type or "IGNORED",
+                "content": {
+                    "type": "TEXT",
+                    "text": "",
+                    "details": {"from": phone},
+                },
+            }
+
+        content_type = "TEXT"
+        text = ""
+        file_obj = None
+
+        if isinstance(data.get("text"), dict):
+            content_type = "TEXT"
+            text = data["text"].get("message") or ""
+        elif isinstance(data.get("text"), str):
+            content_type = "TEXT"
+            text = data["text"]
+        elif isinstance(data.get("audio"), dict):
+            content_type = "AUDIO"
+            file_obj = {"publicUrl": data["audio"].get("audioUrl")}
+        elif isinstance(data.get("image"), dict):
+            content_type = "IMAGE"
+            text = data["image"].get("caption") or ""
+            file_obj = {"publicUrl": data["image"].get("imageUrl")}
+        elif isinstance(data.get("document"), dict):
+            content_type = "DOCUMENT"
+            text = data["document"].get("caption") or ""
+            file_obj = {
+                "publicUrl": data["document"].get("documentUrl"),
+                "fileName": data["document"].get("fileName"),
+            }
+
+        details: Dict[str, Any] = {"from": phone}
+        if file_obj:
+            details["file"] = file_obj
+
+        return {
+            "instanceId": data.get("instanceId"),
+            "messageId": data.get("messageId"),
+            "eventType": "MESSAGE_RECEIVED",
+            "content": {
+                "type": content_type,
+                "text": text,
+                "details": details,
+            },
+        }
 
 # CRM Webhook Schema
 class CrmFile(BaseModel):
