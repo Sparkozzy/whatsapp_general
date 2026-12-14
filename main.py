@@ -56,13 +56,40 @@ async def health_ready():
     try:
         if not redis_client:
             return JSONResponse(status_code=503, content={"status": "not_ready", "service": "whatsapp-general", "reason": "redis_uninitialized"})
-        await redis_client.ping()
-        hb = await redis_client.get("worker:heartbeat:whatsapp_general")
+        await asyncio.wait_for(redis_client.ping(), timeout=2.0)
+        hb = await asyncio.wait_for(redis_client.get("worker:heartbeat:whatsapp_general"), timeout=2.0)
         if not hb:
             return JSONResponse(status_code=503, content={"status": "not_ready", "service": "whatsapp-general", "reason": "worker_heartbeat_missing"})
         return {"status": "ready", "service": "whatsapp-general", "worker_heartbeat": hb.decode() if isinstance(hb, bytes) else hb}
     except Exception as e:
         return JSONResponse(status_code=503, content={"status": "not_ready", "service": "whatsapp-general", "error": str(e)})
+
+
+async def _notify_sentinel(request: Request, exc: Exception) -> None:
+    try:
+        import httpx
+        sentinel_url = os.getenv("SENTINEL_URL", "https://sentinel-sentinel-api.bkpxmb.easypanel.host").rstrip("/")
+        api_key = os.getenv("SENTINEL_API_KEY", os.getenv("WEBHOOK_API_KEY", ""))
+        client_id = request.path_params.get("client_id") or request.query_params.get("client_id")
+        payload = {
+            "service": "whatsapp_general",
+            "endpoint": str(request.url.path),
+            "client_id": str(client_id) if client_id else None,
+            "error_type": type(exc).__name__,
+            "error_message": str(exc)[:500],
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+        }
+        headers = {"x-api-key": api_key} if api_key else {}
+        async with httpx.AsyncClient(timeout=2.5) as client:
+            await client.post(f"{sentinel_url}/api/v1/alerts", json=payload, headers=headers)
+    except Exception:
+        pass
+
+
+@app.exception_handler(Exception)
+async def global_exception_handler(request: Request, exc: Exception):
+    await _notify_sentinel(request, exc)
+    return JSONResponse(status_code=500, content={"detail": "Internal Server Error"})
 
 
 @app.exception_handler(RequestValidationError)
