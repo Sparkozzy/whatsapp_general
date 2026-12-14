@@ -1254,6 +1254,12 @@ async def shutdown(ctx):
     if "redis" in ctx and ctx["redis"]:
         await ctx["redis"].close()
 
+from arq import cron
+from datetime import datetime, timezone
+
+async def worker_heartbeat(ctx):
+    await ctx["redis"].setex("worker:heartbeat:whatsapp_general", 90, datetime.now(timezone.utc).isoformat())
+
 # ARQ Worker Settings
 class WorkerSettings:
     functions = [
@@ -1261,6 +1267,7 @@ class WorkerSettings:
         process_fup_request,
         execute_scheduled_fup_action
     ]
+    cron_jobs = [cron(worker_heartbeat, second={0, 30})]
     on_startup = startup
     on_shutdown = shutdown
     redis_settings = RedisSettings.from_dsn(os.getenv("REDIS_URL", "redis://localhost:6379"))

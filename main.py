@@ -46,8 +46,23 @@ async def lifespan(app: FastAPI):
 app = FastAPI(title="MindFlow WhatsApp Multi-tenant API", lifespan=lifespan)
 
 @app.get("/health")
+@app.get("/health/live")
 async def health_check():
     return {"status": "ok", "service": "whatsapp-general"}
+
+@app.get("/health/ready")
+async def health_ready():
+    from fastapi.responses import JSONResponse
+    try:
+        if not redis_client:
+            return JSONResponse(status_code=503, content={"status": "not_ready", "service": "whatsapp-general", "reason": "redis_uninitialized"})
+        await redis_client.ping()
+        hb = await redis_client.get("worker:heartbeat:whatsapp_general")
+        if not hb:
+            return JSONResponse(status_code=503, content={"status": "not_ready", "service": "whatsapp-general", "reason": "worker_heartbeat_missing"})
+        return {"status": "ready", "service": "whatsapp-general", "worker_heartbeat": hb.decode() if isinstance(hb, bytes) else hb}
+    except Exception as e:
+        return JSONResponse(status_code=503, content={"status": "not_ready", "service": "whatsapp-general", "error": str(e)})
 
 
 @app.exception_handler(RequestValidationError)
