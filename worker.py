@@ -16,6 +16,7 @@ from services.agent import (
     generate_tts_audio,
     generate_fup_decision
 )
+from services.openai_cost_tracker import extract_usage_from_response, record_ledger_usage_async
 import httpx
 
 
@@ -145,7 +146,9 @@ async def run_step_with_retry(
     tenant_supabase: Any,
     worker_func: Callable[[], Any],
     input_data: Dict[str, Any] = None,
-    max_retries: int = 3
+    max_retries: int = 3,
+    client_id: Optional[str] = None,
+    service_name: str = "whats_general",
 ) -> Any:
     """
     Runs a workflow step, registers executions in workflow_step_executions,
@@ -157,28 +160,57 @@ async def run_step_with_retry(
     
     while attempt <= max_retries:
         # Create running step execution record
-        step_exec = tenant_supabase.table("workflow_step_executions").insert({
+        step_insert = {
             "execution_id": execution_id,
             "step_name": step_name,
             "status": "RUNNING",
             "attempt": attempt,
             "input_data": safe_input,
             "started_at": datetime.now(timezone.utc).isoformat()
-        }).execute()
+        }
+        if client_id is not None:
+            step_insert["client_id"] = str(client_id)
+        if service_name:
+            step_insert["service_name"] = service_name
+
+        step_exec = tenant_supabase.table("workflow_step_executions").insert(step_insert).execute()
         
         step_id = step_exec.data[0]["id"]
         
         try:
             # Execute logic
             result = await worker_func()
+            usage_info = result.pop("_usage", None) if isinstance(result, dict) else None
             safe_output = _clean_null_bytes(result if isinstance(result, dict) else {"result": str(result)})
             
             # Record success
-            tenant_supabase.table("workflow_step_executions").update({
+            update_payload = {
                 "status": "SUCCESS",
                 "output_data": safe_output,
                 "completed_at": datetime.now(timezone.utc).isoformat()
-            }).eq("id", step_id).execute()
+            }
+            if usage_info:
+                update_payload.update({
+                    "llm_model": usage_info.get("model"),
+                    "prompt_tokens": int(usage_info.get("prompt_tokens", 0) or 0),
+                    "completion_tokens": int(usage_info.get("completion_tokens", 0) or 0),
+                    "cached_tokens": int(usage_info.get("cached_tokens", 0) or 0),
+                    "cost_usd": float(usage_info.get("cost_usd", 0.0) or 0.0),
+                })
+
+            tenant_supabase.table("workflow_step_executions").update(update_payload).eq("id", step_id).execute()
+
+            if usage_info:
+                await record_ledger_usage_async(
+                    master_supabase=master_supabase,
+                    client_id=client_id,
+                    service_name=service_name,
+                    operation=step_name,
+                    usage=usage_info,
+                    channel="fup" if step_name.startswith("fup_") else "whatsapp",
+                    execution_id=execution_id,
+                    step_id=step_id,
+                )
             
             return result
             
@@ -381,7 +413,7 @@ async def process_whatsapp_response(ctx: Dict[str, Any], client_id: str, phone: 
                 )
             return res
             
-        response_data = await run_step_with_retry("whatsapp_flow_llm_response", execution_id, tenant_supabase, call_agent_llm, {"message": aggregated_text})
+        response_data = await run_step_with_retry("whatsapp_flow_llm_response", execution_id, tenant_supabase, call_agent_llm, {"message": aggregated_text}, client_id=client_id)
         response_type = response_data.get("type", "texto")
         output_text = response_data.get("output", "")
 
@@ -1089,7 +1121,8 @@ async def process_fup_request(
             execution_id,
             tenant_supabase,
             call_fup_llm,
-            {"phone": phone, "model": config.get("fallback_llm_model") or "gpt-4o-mini", "attempt": attempt}
+            {"phone": phone, "model": config.get("fallback_llm_model") or "gpt-4o-mini", "attempt": attempt},
+            client_id=client_id,
         )
 
         # 4. Leitura e Validação de Permissões na tabela client_configurations

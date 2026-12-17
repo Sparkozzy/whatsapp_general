@@ -7,6 +7,7 @@ from typing import List, Dict, Any, Optional
 from pypdf import PdfReader
 from mcp.client.sse import sse_client
 from mcp.client.session import ClientSession
+from services.openai_cost_tracker import extract_usage_from_response, merge_usage
 
 def sanitize_openai_messages(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     """
@@ -106,6 +107,7 @@ async def generate_llm_response(
         
     messages.append({"role": "user", "content": user_message})
 
+    used_model = model
     try:
         response = await openai_client.chat.completions.create(
             model=model,
@@ -116,21 +118,27 @@ async def generate_llm_response(
     except Exception as primary_error:
         # Fallback to fallback_model
         print(f"Primary model {model} failed: {primary_error}. Falling back to {fallback_model}.")
+        used_model = fallback_model
         response = await openai_client.chat.completions.create(
             model=fallback_model,
             messages=messages,
             temperature=fallback_temperature,
             response_format={"type": "json_object"}
         )
-    
+
+    usage_info = extract_usage_from_response(response, fallback_model=used_model)
     try:
         content = response.choices[0].message.content
-        return json.loads(content)
+        res = json.loads(content)
+        if isinstance(res, dict):
+            res["_usage"] = usage_info
+        return res
     except Exception as e:
         # Fallback in case of parse error
         return {
             "type": "texto",
-            "output": response.choices[0].message.content or ""
+            "output": response.choices[0].message.content or "",
+            "_usage": usage_info,
         }
 
 async def generate_fup_decision(
@@ -239,6 +247,7 @@ async def generate_fup_decision(
 
     last_error = None
     messages_to_send = list(base_messages)
+    acc_usage = None
 
     for attempt in range(1, max_retries + 1):
         try:
@@ -248,6 +257,7 @@ async def generate_fup_decision(
                 temperature=temperature,
                 response_format={"type": "json_object"}
             )
+            acc_usage = merge_usage(acc_usage, extract_usage_from_response(response, fallback_model=model))
             raw_content = response.choices[0].message.content or ""
             decision = json.loads(raw_content)
 
@@ -257,6 +267,7 @@ async def generate_fup_decision(
             if "quando_executar" not in decision or not decision["quando_executar"]:
                 raise ValueError("Campo 'quando_executar' obrigatório não fornecido no JSON.")
 
+            decision["_usage"] = acc_usage
             return decision
 
         except Exception as err:
@@ -498,6 +509,7 @@ async def generate_llm_response_with_mcp(
                 except Exception:
                     pass
 
+            acc_usage = None
             while True:
                 kwargs = {
                     "model": model,
@@ -510,6 +522,7 @@ async def generate_llm_response_with_mcp(
                     kwargs["tool_choice"] = "auto"
 
                 response = await openai_client.chat.completions.create(**kwargs)
+                acc_usage = merge_usage(acc_usage, extract_usage_from_response(response, fallback_model=model))
                 msg = response.choices[0].message
 
                 if msg.tool_calls:
@@ -613,6 +626,8 @@ async def generate_llm_response_with_mcp(
                             res_json["tool_calls"] = executed_tool_calls
                         if raw_intermediate_steps:
                             res_json["intermediate_steps"] = raw_intermediate_steps
+                        if acc_usage:
+                            res_json["_usage"] = acc_usage
                         return res_json
                     except json.JSONDecodeError:
                         res_json = {
@@ -623,6 +638,8 @@ async def generate_llm_response_with_mcp(
                             res_json["tool_calls"] = executed_tool_calls
                         if raw_intermediate_steps:
                             res_json["intermediate_steps"] = raw_intermediate_steps
+                        if acc_usage:
+                            res_json["_usage"] = acc_usage
                         return res_json
     except Exception as e:
         print(f"Error in MCP loop: {e}. Falling back to normal response.")
