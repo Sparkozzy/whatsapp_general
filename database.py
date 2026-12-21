@@ -1,7 +1,8 @@
 import os
+import time
 from dotenv import load_dotenv
 from supabase import create_client, Client
-from typing import Dict
+from typing import Dict, Tuple
 
 # Load environment variables
 load_dotenv()
@@ -21,6 +22,8 @@ class ClientDatabaseManager:
     to avoid multiple instances initialization for the same client.
     """
     _clients: Dict[str, Client] = {}
+    _config_cache: Dict[str, Tuple[float, dict]] = {}
+    _CONFIG_CACHE_TTL: float = 600.0  # 10 minutes
 
     @classmethod
     def get_client(cls, client_id: str) -> Client:
@@ -51,15 +54,29 @@ class ClientDatabaseManager:
     @classmethod
     def get_client_config(cls, client_id: str) -> dict:
         """
-        Helper to fetch all configurations of a client from Master DB.
+        Helper to fetch all configurations of a client from Master DB with TTL cache.
+        Falls back to stale cache if Master DB is temporarily unreachable.
         """
-        res = master_supabase.table("client_configurations")\
-            .select("*")\
-            .eq("client_id", client_id)\
-            .single()\
-            .execute()
-        
-        if not res.data:
-            raise ValueError(f"Client configuration not found for client_id: {client_id}")
-        
-        return res.data
+        now = time.monotonic()
+        cached = cls._config_cache.get(client_id)
+        if cached and (now - cached[0]) < cls._CONFIG_CACHE_TTL:
+            return cached[1]
+
+        try:
+            res = master_supabase.table("client_configurations")\
+                .select("*")\
+                .eq("client_id", client_id)\
+                .single()\
+                .execute()
+
+            if not res.data:
+                raise ValueError(f"Client configuration not found for client_id: {client_id}")
+
+            cls._config_cache[client_id] = (now, res.data)
+            return res.data
+        except ValueError:
+            raise
+        except Exception:
+            if cached:
+                return cached[1]
+            raise
