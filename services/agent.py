@@ -10,18 +10,151 @@ from mcp.client.session import ClientSession
 
 
 
+def _compact_tool_output(result_text: str, max_chars: int = 4000, max_list_items: int = 10) -> str:
+    """
+    Compacts MCP tool JSON output without breaking structure:
+    - Removes null/empty values that add noise.
+    - Caps long arrays to max_list_items, annotating total count.
+    - Truncates raw text only if it still exceeds max_chars.
+    """
+    def _clean(obj: Any) -> Any:
+        if isinstance(obj, dict):
+            cleaned = {}
+            for k, v in obj.items():
+                if v is None or v == "" or v == [] or v == {}:
+                    continue
+                cleaned[k] = _clean(v)
+            return cleaned
+        if isinstance(obj, list):
+            if len(obj) > max_list_items:
+                return [_clean(item) for item in obj[:max_list_items]] + [
+                    {"_truncated_note": f"{len(obj) - max_list_items} additional items omitted (total: {len(obj)})"}
+                ]
+            return [_clean(item) for item in obj]
+        return obj
+
+    try:
+        parsed = json.loads(result_text)
+        compacted = json.dumps(_clean(parsed), ensure_ascii=False, separators=(",", ":"))
+    except Exception:
+        compacted = result_text
+
+    if len(compacted) > max_chars:
+        return compacted[:max_chars] + f"... [truncated, original length: {len(compacted)} chars]"
+    return compacted
+
+
+def split_whatsapp_messages(text: str, max_chars: int = 320) -> List[str]:
+    """
+    Deterministic safety splitter used only when a message bubble exceeds max_chars
+    or when a model returns legacy 'output' instead of 'messages'.
+    Never cuts words or alters punctuation.
+    """
+    if not text or not text.strip():
+        return []
+
+    paragraphs = [p.strip() for p in text.strip().split("\n\n") if p.strip()]
+    chunks: List[str] = []
+
+    for p in paragraphs:
+        if len(p) <= max_chars:
+            chunks.append(p)
+            continue
+
+        current = p
+        while len(current) > max_chars:
+            window = current[:max_chars]
+            split_idx = -1
+            for sep in [". ", "! ", "? ", "\n"]:
+                idx = window.rfind(sep)
+                if idx > split_idx:
+                    split_idx = idx + len(sep)
+            if split_idx <= 0:
+                split_idx = window.rfind(" ")
+            if split_idx <= 0:
+                split_idx = max_chars
+            part = current[:split_idx].strip()
+            if part:
+                chunks.append(part)
+            current = current[split_idx:].strip()
+        if current:
+            chunks.append(current)
+
+    return chunks if chunks else [text.strip()]
+
+
+def _normalize_agent_response(data: Dict[str, Any]) -> Dict[str, Any]:
+    """
+    Normalizes LLM JSON output so both 'messages' (preferred list) and legacy 'output' (string)
+    are supported seamlessly without requiring a second LLM call for formatting.
+    """
+    msg_type = data.get("type", "texto")
+    raw_messages = data.get("messages")
+    raw_output = data.get("output")
+
+    if isinstance(raw_messages, list):
+        cleaned = []
+        for item in raw_messages:
+            if item and str(item).strip():
+                cleaned.extend(split_whatsapp_messages(str(item).strip(), max_chars=320))
+        output_text = "\n\n".join(cleaned)
+        return {
+            "type": msg_type,
+            "messages": cleaned,
+            "output": output_text
+        }
+
+    text = str(raw_output or "").strip()
+    split_msgs = split_whatsapp_messages(text, max_chars=320) if text else []
+    return {
+        "type": msg_type,
+        "messages": split_msgs,
+        "output": text
+    }
+
+
+def _build_langfuse_kwargs(
+    openai_client: Any,
+    session_id: Optional[str] = None,
+    user_id: Optional[str] = None,
+    tags: Optional[List[str]] = None,
+    name: Optional[str] = None,
+) -> Dict[str, Any]:
+    """
+    Passes Langfuse tracing kwargs ONLY when using langfuse.openai.AsyncOpenAI,
+    avoiding unexpected keyword errors with standard openai.AsyncOpenAI.
+    """
+    module_name = getattr(type(openai_client), "__module__", "")
+    if "langfuse" not in module_name.lower():
+        return {}
+    kwargs: Dict[str, Any] = {}
+    if name:
+        kwargs["name"] = name
+    if session_id:
+        kwargs["session_id"] = session_id
+    if user_id:
+        kwargs["user_id"] = user_id
+    if tags:
+        kwargs["tags"] = tags
+    return kwargs
+
+
 async def generate_llm_response(
     openai_client,
     system_prompt: str,
     chat_history: List[Dict[str, str]],
     user_message: str,
-    model: str = "gpt-4",
+    model: str = "gpt-4o",
     temperature: float = 0.8,
     fallback_model: str = "gpt-4o-mini",
-    fallback_temperature: float = 0.7
+    fallback_temperature: float = 0.7,
+    max_tokens: int = 800,
+    session_id: Optional[str] = None,
+    user_id: Optional[str] = None,
+    tags: Optional[List[str]] = None
 ) -> Dict[str, Any]:
     """
-    Generates structured response from OpenAI (type: text/audio, output: message content).
+    Generates structured response from OpenAI (type: texto/audio, messages: list of short bubbles).
     Attempts primary model and falls back to fallback_model if it fails.
     """
     # Append structured output instructions to prompt
@@ -29,8 +162,11 @@ async def generate_llm_response(
         "\n\nVocê deve obrigatoriamente responder em formato JSON válido contendo exatamente as seguintes chaves:\n"
         "{\n"
         '  "type": "texto" ou "audio",\n'
-        '  "output": "A mensagem de resposta a ser enviada ao usuário"\n'
-        "}"
+        '  "messages": ["Mensagem 1 curta e natural", "Mensagem 2 se necessário"]\n'
+        "}\n"
+        "Regras para o array 'messages':\n"
+        "- Quando 'type' for 'texto', divida em balões curtos, naturais e humanizados para WhatsApp (ideal até 240 caracteres cada), usando apenas um asterisco '*' para negrito.\n"
+        "- Quando 'type' for 'audio', coloque o texto completo falado em um único item no array."
     )
     
     messages = [
@@ -43,12 +179,18 @@ async def generate_llm_response(
         
     messages.append({"role": "user", "content": user_message})
 
+    lf_kwargs = _build_langfuse_kwargs(
+        openai_client, session_id=session_id, user_id=user_id, tags=tags, name="whatsapp_llm_response"
+    )
+
     try:
         response = await openai_client.chat.completions.create(
             model=model,
             messages=messages,
             temperature=temperature,
-            response_format={"type": "json_object"}
+            max_tokens=max_tokens,
+            response_format={"type": "json_object"},
+            **lf_kwargs
         )
     except Exception as primary_error:
         # Fallback to fallback_model
@@ -57,18 +199,20 @@ async def generate_llm_response(
             model=fallback_model,
             messages=messages,
             temperature=fallback_temperature,
-            response_format={"type": "json_object"}
+            max_tokens=max_tokens,
+            response_format={"type": "json_object"},
+            **lf_kwargs
         )
     
     try:
         content = response.choices[0].message.content
-        return json.loads(content)
+        return _normalize_agent_response(json.loads(content))
     except Exception as e:
         # Fallback in case of parse error
-        return {
+        return _normalize_agent_response({
             "type": "texto",
             "output": response.choices[0].message.content or ""
-        }
+        })
 
 async def generate_fup_decision(
     openai_client,
@@ -306,20 +450,29 @@ async def generate_llm_response_with_mcp(
     model: str = "gpt-4o",
     temperature: float = 0.8,
     execution_id: Optional[str] = None,
-    tenant_supabase: Any = None
+    tenant_supabase: Any = None,
+    max_tokens: int = 1000,
+    max_tool_iterations: int = 5,
+    session_id: Optional[str] = None,
+    user_id: Optional[str] = None,
+    tags: Optional[List[str]] = None
 ) -> Dict[str, Any]:
     """
     Generates a response from OpenAI with MCP Tool Calling support.
     Connects to one or multiple MCP SSE URLs via AsyncExitStack, fetches tools,
-    loops until the agent finishes, and records tool execution steps in workflow_step_executions.
+    loops up to max_tool_iterations with compacted tool payloads, and records
+    tool execution steps in workflow_step_executions.
     """
     json_instructions = (
         "\n\nQuando você terminar de usar ferramentas ou quiser enviar uma mensagem final ao usuário, "
         "você deve obrigatoriamente responder em formato JSON válido contendo exatamente as seguintes chaves:\n"
         "{\n"
         '  "type": "texto" ou "audio",\n'
-        '  "output": "A mensagem de resposta a ser enviada ao usuário"\n'
-        "}"
+        '  "messages": ["Mensagem 1 curta e natural", "Mensagem 2 se necessário"]\n'
+        "}\n"
+        "Regras para o array 'messages':\n"
+        "- Quando 'type' for 'texto', divida em balões curtos, naturais e humanizados para WhatsApp (ideal até 240 caracteres cada), usando apenas um asterisco '*' para negrito.\n"
+        "- Quando 'type' for 'audio', coloque o texto completo falado em um único item no array."
     )
     
     messages = [{"role": "system", "content": system_prompt + json_instructions}]
@@ -410,21 +563,35 @@ async def generate_llm_response_with_mcp(
                 except Exception:
                     pass
 
+            iteration = 0
             while True:
+                iteration += 1
+                force_final = iteration > max_tool_iterations
                 kwargs = {
                     "model": model,
                     "messages": messages,
                     "temperature": temperature,
+                    "max_tokens": max_tokens,
                     "response_format": {"type": "json_object"}
                 }
+                kwargs.update(_build_langfuse_kwargs(
+                    openai_client,
+                    session_id=session_id,
+                    user_id=user_id,
+                    tags=tags,
+                    name=f"whatsapp_llm_mcp_iter_{iteration}"
+                ))
                 if openai_tools:
                     kwargs["tools"] = openai_tools
-                    kwargs["tool_choice"] = "auto"
+                    kwargs["tool_choice"] = "none" if force_final else "auto"
+
+                if force_final:
+                    print(f"[MCP Guardrail] max_tool_iterations ({max_tool_iterations}) atingido. Forçando resposta final ao usuário.")
 
                 response = await openai_client.chat.completions.create(**kwargs)
                 msg = response.choices[0].message
 
-                if msg.tool_calls:
+                if msg.tool_calls and not force_final:
                     messages.append(msg.model_dump(exclude_none=True))
                     
                     for tool_call in msg.tool_calls:
@@ -507,23 +674,24 @@ async def generate_llm_response_with_mcp(
                                 "error": str(tool_err)
                             })
 
+                        compacted_result = _compact_tool_output(result_text, max_chars=4000, max_list_items=10)
                         messages.append({
                             "role": "tool",
                             "tool_call_id": tool_call.id,
-                            "content": result_text
+                            "content": compacted_result
                         })
                 else:
                     content = msg.content
                     try:
-                        res_json = json.loads(content)
+                        res_json = _normalize_agent_response(json.loads(content))
                         if executed_tool_calls:
                             res_json["tool_calls"] = executed_tool_calls
                         return res_json
                     except json.JSONDecodeError:
-                        res_json = {
+                        res_json = _normalize_agent_response({
                             "type": "texto",
                             "output": content or ""
-                        }
+                        })
                         if executed_tool_calls:
                             res_json["tool_calls"] = executed_tool_calls
                         return res_json

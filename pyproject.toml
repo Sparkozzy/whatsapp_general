@@ -19,6 +19,7 @@ python-dotenv = "^1.0.1"
 paramiko = "^5.0.0"
 mcp = "^1.2.0"
 pypdf = "^5.0.0"
+langfuse = "^2.0.0"
 
 
 [tool.poetry.group.dev.dependencies]

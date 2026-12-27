@@ -12,7 +12,7 @@ from services.whatsapp import send_text, send_audio
 from services.agent import (
     generate_llm_response,
     generate_llm_response_with_mcp,
-    format_text_response,
+    split_whatsapp_messages,
     generate_tts_audio,
     generate_fup_decision
 )
@@ -28,6 +28,48 @@ def _clean_null_bytes(val: Any) -> Any:
         return [_clean_null_bytes(item) for item in val]
     return val
 
+def _filter_chat_history_window(raw_rows: list, max_turns: int = 10, max_fup: int = 2) -> list:
+    """
+    Converts raw n8n_chat_histories rows (chronological order) into OpenAI messages,
+    keeping at most max_fup '[Follow-up ...]' messages so automated follow-ups never
+    crowd out real lead messages from the last max_turns window.
+    """
+    history = []
+    fup_seen = 0
+    for row in reversed(raw_rows):
+        msg = row.get("message") or {}
+        msg_type = msg.get("type")
+        content = msg.get("content", "")
+        if isinstance(content, dict):
+            content = content.get("output") or content.get("text") or str(content)
+        elif not isinstance(content, str):
+            content = str(content)
+
+        is_fup = msg_type != "human" and content.lstrip().startswith("[Follow-up ")
+        if is_fup:
+            if fup_seen >= max_fup:
+                continue
+            fup_seen += 1
+
+        role = "user" if msg_type == "human" else "assistant"
+        history.append({"role": role, "content": content})
+        if len(history) >= max_turns:
+            break
+
+    return list(reversed(history))
+
+
+def _flush_step_buffer(tenant_supabase: Any, step_buffer: list) -> None:
+    if not step_buffer:
+        return
+    try:
+        tenant_supabase.table("workflow_step_executions").insert(step_buffer).execute()
+    except Exception as flush_err:
+        print(f"[Step Buffer Warning] Falha ao gravar batch de steps no Supabase: {flush_err}")
+    finally:
+        step_buffer.clear()
+
+
 # EDW Step execution helper with retry and tracking
 async def run_step_with_retry(
     step_name: str,
@@ -35,57 +77,85 @@ async def run_step_with_retry(
     tenant_supabase: Any,
     worker_func: Callable[[], Any],
     input_data: Dict[str, Any] = None,
-    max_retries: int = 3
+    max_retries: int = 3,
+    step_buffer: Optional[list] = None
 ) -> Any:
     """
-    Runs a workflow step, registers executions in workflow_step_executions,
-    and executes retry logic with exponential backoff + jitter.
+    Runs a workflow step, registers executions in workflow_step_executions
+    (or appends to step_buffer for single batch insert), and executes retry
+    logic with exponential backoff + jitter.
     """
     attempt = 1
     delay = 1.0
     safe_input = _clean_null_bytes(input_data)
     
     while attempt <= max_retries:
-        # Create running step execution record
-        step_exec = tenant_supabase.table("workflow_step_executions").insert({
-            "execution_id": execution_id,
-            "step_name": step_name,
-            "status": "RUNNING",
-            "attempt": attempt,
-            "input_data": safe_input,
-            "started_at": datetime.now(timezone.utc).isoformat()
-        }).execute()
-        
-        step_id = step_exec.data[0]["id"]
+        started_at = datetime.now(timezone.utc).isoformat()
+        step_id = None
+
+        if step_buffer is None:
+            # Create running step execution record immediately (legacy mode)
+            step_exec = tenant_supabase.table("workflow_step_executions").insert({
+                "execution_id": execution_id,
+                "step_name": step_name,
+                "status": "RUNNING",
+                "attempt": attempt,
+                "input_data": safe_input,
+                "started_at": started_at
+            }).execute()
+            step_id = step_exec.data[0]["id"]
         
         try:
             # Execute logic
             result = await worker_func()
             safe_output = _clean_null_bytes(result if isinstance(result, dict) else {"result": str(result)})
+            completed_at = datetime.now(timezone.utc).isoformat()
             
-            # Record success
-            tenant_supabase.table("workflow_step_executions").update({
-                "status": "SUCCESS",
-                "output_data": safe_output,
-                "completed_at": datetime.now(timezone.utc).isoformat()
-            }).eq("id", step_id).execute()
+            if step_buffer is not None:
+                step_buffer.append({
+                    "execution_id": execution_id,
+                    "step_name": step_name,
+                    "status": "SUCCESS",
+                    "attempt": attempt,
+                    "input_data": safe_input,
+                    "output_data": safe_output,
+                    "started_at": started_at,
+                    "completed_at": completed_at
+                })
+            else:
+                tenant_supabase.table("workflow_step_executions").update({
+                    "status": "SUCCESS",
+                    "output_data": safe_output,
+                    "completed_at": completed_at
+                }).eq("id", step_id).execute()
             
             return result
             
         except Exception as e:
             error_msg = _clean_null_bytes(str(e))
+            completed_at = datetime.now(timezone.utc).isoformat()
             
-            # Record failure
-            tenant_supabase.table("workflow_step_executions").update({
-                "status": "FAILED",
-                "error_details": error_msg,
-                "completed_at": datetime.now(timezone.utc).isoformat()
-            }).eq("id", step_id).execute()
+            if step_buffer is not None:
+                step_buffer.append({
+                    "execution_id": execution_id,
+                    "step_name": step_name,
+                    "status": "FAILED",
+                    "attempt": attempt,
+                    "input_data": safe_input,
+                    "error_details": error_msg,
+                    "started_at": started_at,
+                    "completed_at": completed_at
+                })
+            else:
+                tenant_supabase.table("workflow_step_executions").update({
+                    "status": "FAILED",
+                    "error_details": error_msg,
+                    "completed_at": completed_at
+                }).eq("id", step_id).execute()
             
             if attempt == max_retries:
                 raise e
 
-            
             # Exponential backoff + jitter
             import sys
             await asyncio.sleep(delay + (sys.float_info.min or 0.1))
@@ -114,8 +184,8 @@ async def process_whatsapp_response(ctx: Dict[str, Any], client_id: str, phone: 
         tts_format = config.get("tts_format") or "mp3"
         tts_latency = config.get("tts_latency") or "normal"
         
-        # Fetch LLM configurations (defaulting to n8n parameters if not present)
-        llm_model = config.get("llm_model") or "gpt-4"
+        # Fetch LLM configurations (defaulting to gpt-4o instead of legacy gpt-4)
+        llm_model = config.get("llm_model") or "gpt-4o"
         llm_temp = config.get("llm_temperature")
         llm_temperature = float(llm_temp) if llm_temp is not None else 0.8
         
@@ -172,16 +242,11 @@ async def process_whatsapp_response(ctx: Dict[str, Any], client_id: str, phone: 
             
         await run_step_with_retry("whatsapp_flow_update_last_msg_time", execution_id, tenant_supabase, update_last_msg, {"phone": phone, "message": aggregated_text})
 
-        # 4. Fetch Prompt
+        # 4. Fetch Prompt (with short TTL cache)
         async def fetch_prompt():
             if not prompt_id:
                 raise ValueError("prompt_id not configured for this client.")
-            res = master_supabase.table("Prompts").select("Prompt_Text").eq("id", prompt_id).single().execute()
-            data = res.data or {}
-            if isinstance(data, dict):
-                raw_prompt = data.get("Prompt_Text", "") or ""
-            else:
-                raw_prompt = str(data)
+            raw_prompt = ClientDatabaseManager.get_prompt_text(prompt_id)
             
             from zoneinfo import ZoneInfo
             now_br = datetime.now(ZoneInfo("America/Sao_Paulo")).strftime("%d/%m/%Y %H:%M:%S")
@@ -215,7 +280,7 @@ async def process_whatsapp_response(ctx: Dict[str, Any], client_id: str, phone: 
         prompt_res = await run_step_with_retry("whatsapp_flow_fetch_prompt", execution_id, tenant_supabase, fetch_prompt, {"prompt_id": prompt_id})
         system_prompt = prompt_res["prompt"]
 
-        # 5. Load Chat History
+        # 5. Load Chat History (fetch 15, keep max 2 FUP entries so real lead turns stay intact)
         async def load_chat_history():
             # Query n8n_chat_histories table inside client's DB
             try:
@@ -223,21 +288,11 @@ async def process_whatsapp_response(ctx: Dict[str, Any], client_id: str, phone: 
                     .select("message, id")\
                     .eq("session_id", phone)\
                     .order("id", desc=True)\
-                    .limit(10)\
+                    .limit(15)\
                     .execute()
                 # Reverse to get chronological order
                 raw_history = list(reversed(res.data))
-                history = []
-                for row in raw_history:
-                    msg = row.get("message") or {}
-                    msg_type = msg.get("type")
-                    content = msg.get("content", "")
-                    if isinstance(content, dict):
-                        content = content.get("output") or content.get("text") or str(content)
-                    elif not isinstance(content, str):
-                        content = str(content)
-                    role = "user" if msg_type == "human" else "assistant"
-                    history.append({"role": role, "content": content})
+                history = _filter_chat_history_window(raw_history, max_turns=10, max_fup=2)
             except Exception:
                 # If table does not exist or fails, return empty list
                 history = []
@@ -266,7 +321,10 @@ async def process_whatsapp_response(ctx: Dict[str, Any], client_id: str, phone: 
                     model=llm_model,
                     temperature=llm_temperature,
                     execution_id=execution_id,
-                    tenant_supabase=tenant_supabase
+                    tenant_supabase=tenant_supabase,
+                    session_id=phone,
+                    user_id=client_id,
+                    tags=["whatsapp_flow", f"client:{client_id}"]
                 )
             else:
                 res = await generate_llm_response(
@@ -277,13 +335,24 @@ async def process_whatsapp_response(ctx: Dict[str, Any], client_id: str, phone: 
                     model=llm_model,
                     temperature=llm_temperature,
                     fallback_model=fallback_llm_model,
-                    fallback_temperature=fallback_llm_temperature
+                    fallback_temperature=fallback_llm_temperature,
+                    session_id=phone,
+                    user_id=client_id,
+                    tags=["whatsapp_flow", f"client:{client_id}"]
                 )
             return res
             
-        response_data = await run_step_with_retry("whatsapp_flow_llm_response", execution_id, tenant_supabase, call_agent_llm, {"message": aggregated_text})
+        response_data = await run_step_with_retry(
+            "whatsapp_flow_llm_response",
+            execution_id,
+            tenant_supabase,
+            call_agent_llm,
+            {"message": aggregated_text},
+            max_retries=1
+        )
         response_type = response_data.get("type", "texto")
         output_text = response_data.get("output", "")
+        direct_messages = response_data.get("messages")
 
         # 7. Dispatch Response (Text / Audio)
         if response_type == "audio":
@@ -320,14 +389,16 @@ async def process_whatsapp_response(ctx: Dict[str, Any], client_id: str, phone: 
                 
             await run_step_with_retry("whatsapp_flow_send_audio", execution_id, tenant_supabase, send_audio_zapi, {"phone": phone})
         else:
-            # Format text into short messages
-            async def format_messages():
-                msgs = await format_text_response(openai_client, output_text)
-                return {"messages": msgs}
-                
-            format_res = await run_step_with_retry("whatsapp_flow_format_text_response", execution_id, tenant_supabase, format_messages, {"text": output_text})
-            messages_to_send = format_res["messages"]
-            
+            # Use bubbles already structured by the main LLM (zero extra LLM call)
+            # with deterministic Python safety splitter as fallback
+            if isinstance(direct_messages, list) and direct_messages:
+                messages_to_send = [m.strip() for m in direct_messages if m and m.strip()]
+            else:
+                messages_to_send = split_whatsapp_messages(output_text, max_chars=320)
+
+            if not output_text and messages_to_send:
+                output_text = "\n\n".join(messages_to_send)
+
             # Send each text message with 1.5s delay
             async def send_text_messages():
                 sent_results = []
@@ -371,38 +442,42 @@ async def process_whatsapp_response(ctx: Dict[str, Any], client_id: str, phone: 
             
         await run_step_with_retry("whatsapp_flow_save_memory", execution_id, tenant_supabase, save_chat_memory, {"phone": phone})
 
-        # Trigger FUP flow safely scheduled after 10 minutes of inactivity
-        try:
-            fup_exec_res = tenant_supabase.table("workflow_executions").insert({
-                "workflow_name": "fup_flow",
-                "status": "PENDING",
-                "input_data": {"client_id": client_id, "phone": phone, "trigger": "post_whatsapp_response", "delay_minutes": 10}
-            }).execute()
-            if fup_exec_res.data:
-                fup_execution_id = fup_exec_res.data[0]["id"]
-                redis_pool = ctx.get("redis")
-                fup_target_time = datetime.now(timezone.utc) + timedelta(minutes=10)
-                if redis_pool:
-                    await redis_pool.enqueue_job(
-                        "process_fup_request",
-                        client_id,
-                        phone,
-                        fup_execution_id,
-                        1,
-                        _defer_until=fup_target_time
-                    )
-                else:
-                    asyncio.create_task(
-                        process_fup_request(
-                            ctx=ctx,
-                            client_id=client_id,
-                            phone=phone,
-                            execution_id=fup_execution_id,
-                            attempt=1
+        # Trigger FUP flow safely scheduled after 10 minutes of inactivity (only if enabled for tenant)
+        if config.get("fup", True) is False:
+            print(f"[FUP Trigger] FUP desativado para client_id={client_id}. Não agendando.")
+        else:
+            try:
+                fup_exec_res = tenant_supabase.table("workflow_executions").insert({
+                    "workflow_name": "fup_flow",
+                    "status": "PENDING",
+                    "input_data": {"client_id": client_id, "phone": phone, "trigger": "post_whatsapp_response", "delay_minutes": 10}
+                }).execute()
+                if fup_exec_res.data:
+                    fup_execution_id = fup_exec_res.data[0]["id"]
+                    redis_pool = ctx.get("redis")
+                    fup_target_time = datetime.now(timezone.utc) + timedelta(minutes=10)
+                    if redis_pool:
+                        await redis_pool.enqueue_job(
+                            "process_fup_request",
+                            client_id,
+                            phone,
+                            fup_execution_id,
+                            1,
+                            _defer_until=fup_target_time,
+                            _job_id=f"fup:{client_id}:{phone}:1"
                         )
-                    )
-        except Exception as fup_err:
-            print(f"[FUP Trigger Warning] Failed to schedule FUP process: {fup_err}")
+                    else:
+                        asyncio.create_task(
+                            process_fup_request(
+                                ctx=ctx,
+                                client_id=client_id,
+                                phone=phone,
+                                execution_id=fup_execution_id,
+                                attempt=1
+                            )
+                        )
+            except Exception as fup_err:
+                print(f"[FUP Trigger Warning] Failed to schedule FUP process: {fup_err}")
 
         # Finish master as SUCCESS
         tenant_supabase.table("workflow_executions").update({
@@ -666,6 +741,16 @@ async def process_fup_request(
     }).eq("id", execution_id).execute()
 
     try:
+        # 0. Gate antecipado: não carrega prompt nem chama LLM se FUP estiver desativado para o cliente
+        early_config = ClientDatabaseManager.get_client_config(client_id)
+        if early_config.get("fup", True) is False:
+            tenant_supabase.table("workflow_executions").update({
+                "status": "SUCCESS",
+                "output_data": {"outcome": "fup_disabled_for_client"},
+                "completed_at": datetime.now(timezone.utc).isoformat()
+            }).eq("id", execution_id).execute()
+            return
+
         # 1. Leitura de config no Master e Prompt no Supabase
         async def fetch_prompt_and_config():
             config = ClientDatabaseManager.get_client_config(client_id)
@@ -792,7 +877,7 @@ async def process_fup_request(
                 chat_history=chat_history,
                 model=llm_model,
                 temperature=0.2,
-                max_retries=3,
+                max_retries=2,
                 attempt=attempt
             )
 
@@ -932,7 +1017,16 @@ async def startup(ctx):
     openai_key = os.getenv("OPENAI_API_KEY") or os.getenv("Openai_api_key")
     if not openai_key:
         raise ValueError("OPENAI_API_KEY (or Openai_api_key) must be set in the environment")
-    ctx["openai"] = AsyncOpenAI(api_key=openai_key)
+
+    if os.getenv("LANGFUSE_PUBLIC_KEY") and os.getenv("LANGFUSE_SECRET_KEY"):
+        try:
+            from langfuse.openai import AsyncOpenAI as LangfuseAsyncOpenAI
+            ctx["openai"] = LangfuseAsyncOpenAI(api_key=openai_key)
+        except Exception as e:
+            print(f"Warning: Could not initialize Langfuse AsyncOpenAI in worker ({e}). Falling back to standard AsyncOpenAI.")
+            ctx["openai"] = AsyncOpenAI(api_key=openai_key)
+    else:
+        ctx["openai"] = AsyncOpenAI(api_key=openai_key)
 
     # Injetar pool do Redis no contexto para agendamento de jobs futuros
     redis_url = os.getenv("REDIS_URL", "redis://localhost:6379")

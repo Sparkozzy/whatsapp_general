@@ -32,8 +32,17 @@ async def lifespan(app: FastAPI):
     
     openai_key = os.getenv("OPENAI_API_KEY") or os.getenv("Openai_api_key")
     if openai_key:
-        from openai import AsyncOpenAI
-        openai_client = AsyncOpenAI(api_key=openai_key)
+        if os.getenv("LANGFUSE_PUBLIC_KEY") and os.getenv("LANGFUSE_SECRET_KEY"):
+            try:
+                from langfuse.openai import AsyncOpenAI as LangfuseAsyncOpenAI
+                openai_client = LangfuseAsyncOpenAI(api_key=openai_key)
+            except Exception as e:
+                print(f"Warning: Could not initialize Langfuse AsyncOpenAI ({e}). Falling back to standard AsyncOpenAI.")
+                from openai import AsyncOpenAI
+                openai_client = AsyncOpenAI(api_key=openai_key)
+        else:
+            from openai import AsyncOpenAI
+            openai_client = AsyncOpenAI(api_key=openai_key)
         
     yield
     if redis_client:
